@@ -990,6 +990,53 @@ pub struct AppVersionInfo {
     pub version: String,
     pub os: String,
     pub arch: String,
+    pub bundle_type: Option<String>,
+}
+
+fn detect_bundle_type_label() -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri::utils::config::BundleType;
+        if let Some(bt) = tauri::utils::platform::bundle_type() {
+            let label = match bt {
+                BundleType::Rpm => "rpm",
+                BundleType::Deb => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if Path::new("/etc/arch-release").exists() && !Path::new("/usr/bin/dpkg").exists() {
+                            "pacman"
+                        } else {
+                            "deb"
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        "deb"
+                    }
+                }
+                BundleType::AppImage => "appimage",
+                BundleType::Nsis => "nsis",
+                BundleType::Msi => "msi",
+                BundleType::App | BundleType::Dmg => "app",
+            };
+            return Some(label.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("APPIMAGE").is_some() {
+                return Some("appimage".to_string());
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "android")]
+    {
+        Some("apk".to_string())
+    }
+    #[cfg(target_os = "ios")]
+    {
+        Some("ipa".to_string())
+    }
 }
 
 #[tauri::command]
@@ -998,6 +1045,384 @@ pub fn get_app_version() -> AppVersionInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
+        bundle_type: detect_bundle_type_label(),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "event", content = "data")]
+pub enum DesktopUpdateProgressEvent {
+    #[serde(rename_all = "camelCase")]
+    Started {
+        content_length: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        chunk_length: usize,
+    },
+    Finished,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxPkgFormat {
+    Rpm,
+    Deb,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_linux_package_magic(bytes: &[u8], format: LinuxPkgFormat) -> Result<(), String> {
+    match format {
+        LinuxPkgFormat::Rpm => {
+            // Standard RPM lead magic: 0xED 0xAB 0xEE 0xDB (minimum 96-byte lead header)
+            if bytes.len() < 96 || bytes[0..4] != [0xed, 0xab, 0xee, 0xdb] {
+                return Err("Downloaded update archive is not a valid RPM package.".to_string());
+            }
+            Ok(())
+        }
+        LinuxPkgFormat::Deb => {
+            if bytes.len() < 64 || !bytes.starts_with(b"!<arch>\n") {
+                return Err("Downloaded update archive is not a valid Debian (.deb) package.".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PkexecOutcome {
+    Installed,
+    CancelledByUser,
+    AgentUnavailable,
+    CommandFailed(String),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn classify_pkexec_exit(exit_code: Option<i32>, stderr: &str, stdout: &str) -> PkexecOutcome {
+    match exit_code {
+        Some(0) => PkexecOutcome::Installed,
+        Some(126) => PkexecOutcome::CancelledByUser,
+        Some(127) => {
+            let combined = format!("{} {}", stderr, stdout).to_lowercase();
+            if combined.contains("no authentication agent")
+                || combined.contains("agent was not")
+                || combined.contains("error getting authority")
+                || combined.trim().is_empty()
+            {
+                PkexecOutcome::AgentUnavailable
+            } else {
+                PkexecOutcome::CommandFailed(
+                    "Administrator authentication failed or was not authorized.".to_string(),
+                )
+            }
+        }
+        _ => {
+            let detail = stderr.trim();
+            let fallback = stdout.trim();
+            let msg = if !detail.is_empty() {
+                detail.to_string()
+            } else if !fallback.is_empty() {
+                fallback.to_string()
+            } else {
+                format!(
+                    "Package installer exited with code {}",
+                    exit_code.map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string())
+                )
+            };
+            PkexecOutcome::CommandFailed(msg)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct TempUpdatePackageGuard {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TempUpdatePackageGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stage_verified_linux_package(
+    bytes: &[u8],
+    ext: &str,
+) -> Result<(TempUpdatePackageGuard, std::path::PathBuf), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let candidates = [
+        std::env::temp_dir(),
+        std::path::PathBuf::from("/var/tmp"),
+    ];
+
+    for base in candidates {
+        if !base.exists() {
+            continue;
+        }
+        let dir = base.join(format!("totumvault_update_{}", Uuid::new_v4()));
+        if fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        // 0o755 on directory + 0o644 on verified package so root/rpm/dpkg under SELinux can read cleanly
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        let pkg_path = dir.join(format!("totumvault-update.{}", ext));
+        if fs::write(&pkg_path, bytes).is_ok() {
+            let _ = fs::set_permissions(&pkg_path, fs::Permissions::from_mode(0o644));
+            return Ok((TempUpdatePackageGuard { dir }, pkg_path));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    Err("Unable to create temporary staging directory for update package.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn prompt_graphical_sudo_password() -> Result<String, String> {
+    use std::process::Command;
+
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_lowercase();
+    let prefer_kde = desktop.contains("kde") || desktop.contains("plasma");
+
+    let try_kdialog = || -> Option<Result<String, String>> {
+        let out = Command::new("kdialog")
+            .args([
+                "--title",
+                "TotumVault Update",
+                "--password",
+                "Enter your administrator password to install the TotumVault update:",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            Some(Ok(String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string()))
+        } else {
+            Some(Err("Update cancelled: authentication dialog was dismissed.".to_string()))
+        }
+    };
+
+    let try_zenity = || -> Option<Result<String, String>> {
+        let out = Command::new("zenity")
+            .args([
+                "--password",
+                "--title=TotumVault Update",
+                "--text=Enter your administrator password to install the TotumVault update:",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            Some(Ok(String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string()))
+        } else {
+            Some(Err("Update cancelled: authentication dialog was dismissed.".to_string()))
+        }
+    };
+
+    if prefer_kde {
+        if let Some(res) = try_kdialog() {
+            return res;
+        }
+        if let Some(res) = try_zenity() {
+            return res;
+        }
+    } else {
+        if let Some(res) = try_zenity() {
+            return res;
+        }
+        if let Some(res) = try_kdialog() {
+            return res;
+        }
+    }
+
+    Err("No graphical Polkit authentication agent (or kdialog/zenity) is available to authorize package installation. Please download and install the package manually.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn install_staged_linux_package(pkg_path: &Path, format: LinuxPkgFormat) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Note: `bytes` have ALREADY been cryptographically verified against TotumVault's
+    // Ed25519 Minisign public key (`tauri.conf.json` -> `plugins.updater.pubkey`).
+    // On Fedora 43+/45+ (RPM 6.x), `%{_pkgverify_level}` defaults to `all`, which rejects
+    // `rpm -U` unless `--nosignature` is passed or an RPM GPG key was pre-imported into `/var/lib/rpm`.
+    // Passing `--nosignature` keeps RPM SHA-256 header/payload digest checks enabled while
+    // relying on Tauri's verified Ed25519 signature for authenticity.
+    let (cmd_bin, cmd_args): (&str, Vec<&str>) = match format {
+        LinuxPkgFormat::Rpm => ("rpm", vec!["-U", "--nosignature", "--replacepkgs"]),
+        LinuxPkgFormat::Deb => ("dpkg", vec!["-i"]),
+    };
+
+    let pkexec_res = Command::new("pkexec")
+        .arg("--disable-internal-agent")
+        .arg(cmd_bin)
+        .args(&cmd_args)
+        .arg(pkg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+
+    match pkexec_res {
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            match classify_pkexec_exit(output.status.code(), &stderr, &stdout) {
+                PkexecOutcome::Installed => return Ok(()),
+                PkexecOutcome::CancelledByUser => {
+                    return Err("Update cancelled: authentication dialog was dismissed.".to_string());
+                }
+                PkexecOutcome::CommandFailed(msg) => {
+                    return Err(format!("Failed to install update package: {}", msg));
+                }
+                PkexecOutcome::AgentUnavailable => {
+                    // Fall through to single graphical sudo prompt when no Polkit agent is running
+                }
+            }
+        }
+        Err(_) => {
+            // `pkexec` not installed; fall through to graphical sudo prompt
+        }
+    }
+
+    let mut password = prompt_graphical_sudo_password()?;
+    let sudo_res = (|| -> Result<(), String> {
+        let mut child = Command::new("sudo")
+            .args(["-S", "-k", "-p", ""])
+            .arg(cmd_bin)
+            .args(&cmd_args)
+            .arg(pkg_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to invoke sudo for update installation: {}", e))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "{}", password);
+        }
+
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed waiting for package installer: {}", e))?;
+
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.to_lowercase().contains("incorrect password")
+                || stderr.to_lowercase().contains("sorry, try again")
+            {
+                Err("Administrator password was incorrect. Please try again.".to_string())
+            } else if !stderr.is_empty() {
+                Err(format!("Failed to install update package: {}", stderr))
+            } else {
+                Err("Failed to install update package via sudo.".to_string())
+            }
+        }
+    })();
+    password.zeroize();
+    sudo_res
+}
+
+#[tauri::command]
+pub async fn install_desktop_update(
+    #[cfg(not(any(target_os = "android", target_os = "ios")))] webview: tauri::Webview,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))] rid: tauri::ResourceId,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))] on_event: tauri::ipc::Channel<DesktopUpdateProgressEvent>,
+    policy: State<'_, Arc<NetworkPolicyService>>,
+) -> Result<(), String> {
+    let _net_guard = policy
+        .require_network_access("updater:download")
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("Desktop updater is not supported on mobile platforms.".to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let update = {
+            let res = webview
+                .resources_table()
+                .get::<tauri_plugin_updater::Update>(rid)
+                .map_err(|e| format!("Updater session expired or invalid: {}", e))?;
+            (*res).clone()
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            use tauri::utils::config::BundleType;
+            let linux_pkg_format = match tauri::utils::platform::bundle_type() {
+                Some(BundleType::Rpm) => Some(LinuxPkgFormat::Rpm),
+                Some(BundleType::Deb) => {
+                    if Path::new("/etc/arch-release").exists() && !Path::new("/usr/bin/dpkg").exists() {
+                        return Err("Arch Linux installation detected: please click 'Download Package Manually' to upgrade with pacman -U.".to_string());
+                    }
+                    Some(LinuxPkgFormat::Deb)
+                }
+                _ => None,
+            };
+
+            if let Some(pkg_format) = linux_pkg_format {
+                let mut first_chunk = true;
+                let verified_bytes = update
+                    .download(
+                        |chunk_length, content_length| {
+                            if first_chunk {
+                                first_chunk = false;
+                                let _ = on_event.send(DesktopUpdateProgressEvent::Started { content_length });
+                            }
+                            let _ = on_event.send(DesktopUpdateProgressEvent::Progress { chunk_length });
+                        },
+                        || {
+                            let _ = on_event.send(DesktopUpdateProgressEvent::Finished);
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("Update download or signature verification failed: {}", e))?;
+
+                verify_linux_package_magic(&verified_bytes, pkg_format)?;
+
+                let ext = match pkg_format {
+                    LinuxPkgFormat::Rpm => "rpm",
+                    LinuxPkgFormat::Deb => "deb",
+                };
+
+                return tauri::async_runtime::spawn_blocking(move || {
+                    let (_guard, pkg_path) = stage_verified_linux_package(&verified_bytes, ext)?;
+                    install_staged_linux_package(&pkg_path, pkg_format)
+                })
+                .await
+                .map_err(|e| format!("Installer task error: {}", e))?;
+            }
+        }
+
+        let mut first_chunk = true;
+        update
+            .download_and_install(
+                |chunk_length, content_length| {
+                    if first_chunk {
+                        first_chunk = false;
+                        let _ = on_event.send(DesktopUpdateProgressEvent::Started { content_length });
+                    }
+                    let _ = on_event.send(DesktopUpdateProgressEvent::Progress { chunk_length });
+                },
+                || {
+                    let _ = on_event.send(DesktopUpdateProgressEvent::Finished);
+                },
+            )
+            .await
+            .map_err(|e| format!("Update installation failed: {}", e))
     }
 }
 
@@ -1356,6 +1781,40 @@ mod tests {
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_updater_magic_and_pkexec_classification() {
+        let mut valid_rpm = vec![0u8; 128];
+        valid_rpm[0..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+        assert!(verify_linux_package_magic(&valid_rpm, LinuxPkgFormat::Rpm).is_ok());
+        assert!(verify_linux_package_magic(b"not an rpm", LinuxPkgFormat::Rpm).is_err());
+
+        let mut valid_deb = b"!<arch>\n".to_vec();
+        valid_deb.resize(96, 0x20);
+        assert!(verify_linux_package_magic(&valid_deb, LinuxPkgFormat::Deb).is_ok());
+        assert!(verify_linux_package_magic(&valid_rpm, LinuxPkgFormat::Deb).is_err());
+
+        assert_eq!(classify_pkexec_exit(Some(0), "", ""), PkexecOutcome::Installed);
+        assert_eq!(
+            classify_pkexec_exit(Some(126), "Request dismissed", ""),
+            PkexecOutcome::CancelledByUser
+        );
+        assert_eq!(
+            classify_pkexec_exit(Some(127), "Error: No authentication agent available.", ""),
+            PkexecOutcome::AgentUnavailable
+        );
+        assert_eq!(
+            classify_pkexec_exit(
+                Some(1),
+                "package totum-vault-0:2.0.2-1.x86_64 does not verify: no signature\n",
+                ""
+            ),
+            PkexecOutcome::CommandFailed(
+                "package totum-vault-0:2.0.2-1.x86_64 does not verify: no signature".to_string()
+            )
+        );
     }
 
     #[test]

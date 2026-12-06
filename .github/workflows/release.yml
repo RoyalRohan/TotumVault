@@ -50,6 +50,25 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Extract Release Notes from CHANGELOG.md
+        id: changelog
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          NOTES=$(awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d')
+          if [ -z "$NOTES" ]; then
+            NOTES="Production distribution packages for TotumVault Password Manager (Windows, macOS, Ubuntu/Debian, Fedora/RPM, Arch Linux, and Android)."
+          fi
+          {
+            echo "notes<<EOF_CHANGELOG_NOTES"
+            echo "$NOTES"
+            echo "EOF_CHANGELOG_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and Publish Release Binaries
         uses: tauri-apps/tauri-action@v0
         env:
@@ -59,7 +78,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'TotumVault ${{ github.ref_name }}'
-          releaseBody: 'Production distribution packages for TotumVault Password Manager (Windows, macOS, Ubuntu/Debian, Fedora/RPM, Arch Linux, and Android).'
+          releaseBody: ${{ steps.changelog.outputs.notes }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

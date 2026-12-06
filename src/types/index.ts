@@ -349,6 +349,7 @@ export interface AppVersionInfo {
   version: string;
   os: string;
   arch: string;
+  bundle_type?: string | null;
 }
 
 export interface UpdateInfo {

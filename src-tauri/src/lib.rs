@@ -190,6 +190,7 @@ pub fn run() {
             commands::read_source_file,
             commands::read_binary_source_file,
             commands::get_app_version,
+            commands::install_desktop_update,
             commands::get_login_folders,
             commands::create_login_folder,
             commands::rename_login_folder,

@@ -29,6 +29,9 @@ TotumVault v2.0.2 is a comprehensive security and reliability hardening release 
   - Extended CSV formula neutralization (`escape_csv` / `clean_csv_field`) to cover leading-whitespace and pipe (`|`) command triggers.
 
 ### Fixed
+- **Fedora / RPM 6.x & Linux Desktop In-App Updater (`install_desktop_update`)**:
+  - Resolved Fedora 43/44/45+ (`RPM 6.x`) in-app update failures where raw `pkexec rpm -U` rejected Ed25519 Minisign-verified `.rpm` updates (`does not verify: no signature` under `%{_pkgverify_level} = all`) and triggered a duplicate `zenity --password` prompt on KDE Plasma / GNOME.
+  - Added native `install_desktop_update` handling that verifies the Ed25519 Minisign signature and archive header magic, installs via `pkexec --disable-internal-agent rpm -U --nosignature --replacepkgs` (keeping RPM SHA-256 payload/header digest checks enabled), stops cleanly on Polkit cancellation (`126`), surfaces exact `rpm`/`dpkg` errors in `UpdateDialog`, provides a 1-click manual package download fallback, and embeds full changelog notes into `latest.json`.
 - **Atomic SQLite Transactions & WAL-Safe Import Rollback (`VaultManager`)**: Wrapped `change_master_password`, `import_backup`, `setup_biometric_unlock`, and `disable_biometric_unlock` in atomic SQLite transactions, and added `PRAGMA wal_checkpoint(TRUNCATE)` plus `-wal`/`-shm` sidecar cleanup during `commit_import` snapshotting and rollback.
 - **Biometric Enrollment Sync After Password Rotation or Restore (`VaultContext`)**: Automatically cleared Android Keystore biometric enrollment and local tokens upon master password rotation or `.tvault` backup restore, and verified backend `is_biometric_enabled` status on startup.
 

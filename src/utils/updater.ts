@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, Channel } from '@tauri-apps/api/core';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -36,6 +36,70 @@ export async function getAppVersionInfo(): Promise<AppVersionInfo> {
   }
 }
 
+const GENERIC_RELEASE_BODY_PREFIX = 'Production distribution packages for TotumVault';
+
+function resolveDirectPlatformUrl(
+  version: string,
+  appVersion: AppVersionInfo,
+  rawJson?: Record<string, any>
+): { assetName?: string; assetDownloadUrl?: string } {
+  const platforms = (rawJson?.platforms || {}) as Record<string, { url?: string }>;
+  const os = appVersion.os.toLowerCase();
+  const bt = (appVersion.bundle_type || '').toLowerCase();
+
+  let url: string | undefined;
+  if (os.includes('linux')) {
+    if (bt === 'rpm') {
+      url = platforms['linux-x86_64-rpm']?.url;
+    } else if (bt === 'deb') {
+      url = platforms['linux-x86_64-deb']?.url;
+    } else if (bt === 'pacman') {
+      url = `https://github.com/RoyalRohan/TotumVault/releases/download/v${version}/totumvault-bin-${version}-1-x86_64.pkg.tar.zst`;
+    } else {
+      url = platforms['linux-x86_64-appimage']?.url || platforms['linux-x86_64']?.url;
+    }
+  } else if (os.includes('win')) {
+    url = platforms['windows-x86_64-nsis']?.url || platforms['windows-x86_64']?.url;
+  } else if (os.includes('mac') || os.includes('darwin')) {
+    url = `https://github.com/RoyalRohan/TotumVault/releases/download/v${version}/TotumVault_${version}_universal.dmg`;
+  }
+
+  if (!url) return {};
+  const assetName = url.split('/').pop();
+  return { assetName, assetDownloadUrl: url };
+}
+
+async function fetchRichReleaseNotesIfNeeded(version: string, existingBody?: string): Promise<string> {
+  const trimmed = (existingBody || '').trim();
+  if (trimmed && !trimmed.startsWith(GENERIC_RELEASE_BODY_PREFIX)) {
+    return trimmed;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch(
+      `https://api.github.com/repos/RoyalRohan/TotumVault/releases/tags/v${version}`,
+      {
+        headers: { Accept: 'application/vnd.github.v3+json' },
+        signal: controller.signal,
+      }
+    );
+    if (res.ok) {
+      const json = await res.json();
+      if (typeof json?.body === 'string' && json.body.trim()) {
+        return json.body.trim();
+      }
+    }
+  } catch {
+    // Best-effort enrichment; fall back to existing body on offline/rate-limit
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return trimmed || 'New features, performance enhancements, and security updates.';
+}
+
 export async function checkAppUpdate(): Promise<UpdateInfo> {
   // 0. Verify backend network policy before initiating any network activity
   await requireNetworkAccess('updater:check');
@@ -48,16 +112,26 @@ export async function checkAppUpdate(): Promise<UpdateInfo> {
     try {
       const update = await check();
       if (update) {
+        const directAsset = resolveDirectPlatformUrl(
+          update.version,
+          appVersion,
+          update.rawJson as Record<string, any> | undefined
+        );
+        const releaseNotes = await fetchRichReleaseNotesIfNeeded(update.version, update.body);
+        const isArchPacman = (appVersion.bundle_type || '').toLowerCase() === 'pacman';
+
         return {
           currentVersion: update.currentVersion || appVersion.version,
           latestVersion: update.version,
           hasUpdate: true,
           releaseTitle: `TotumVault v${update.version}`,
-          releaseNotes: update.body || 'New features, performance enhancements, and security updates.',
+          releaseNotes,
           publishedAt: update.date || '',
           htmlUrl: `https://github.com/RoyalRohan/TotumVault/releases/tag/v${update.version}`,
+          assetName: directAsset.assetName,
+          assetDownloadUrl: directAsset.assetDownloadUrl,
           updateObject: update,
-          isDesktopUpdater: true,
+          isDesktopUpdater: !isArchPacman,
         };
       }
     } catch (err: any) {
@@ -104,10 +178,22 @@ export async function checkAppUpdate(): Promise<UpdateInfo> {
       matchedAsset = asset;
       break;
     } else if (os.includes('linux')) {
-      if (name.endsWith('.appimage')) {
+      const bt = (appVersion.bundle_type || '').toLowerCase();
+      if (bt === 'rpm' && name.endsWith('.rpm')) {
         matchedAsset = asset;
         break;
-      } else if (name.endsWith('.deb')) {
+      } else if (bt === 'deb' && name.endsWith('.deb')) {
+        matchedAsset = asset;
+        break;
+      } else if (bt === 'pacman' && name.endsWith('.pkg.tar.zst')) {
+        matchedAsset = asset;
+        break;
+      } else if (name.endsWith('.appimage')) {
+        matchedAsset = asset;
+        if (!bt || bt === 'appimage') break;
+      } else if (name.endsWith('.rpm') && !matchedAsset) {
+        matchedAsset = asset;
+      } else if (name.endsWith('.deb') && !matchedAsset) {
         matchedAsset = asset;
       }
     } else if (os.includes('android') && name.endsWith('.apk')) {
@@ -168,7 +254,7 @@ export async function downloadAndInstallUpdate(
 
     onProgress?.(5, 'Preparing secure download...');
 
-    await updateInfo.updateObject.downloadAndInstall((event: any) => {
+    const handleProgressEvent = (event: any) => {
       switch (event.event) {
         case 'Started':
           totalLength = event.data?.contentLength || 0;
@@ -190,7 +276,18 @@ export async function downloadAndInstallUpdate(
           onProgress?.(98, 'Verifying cryptographic signature and installing...');
           break;
       }
-    });
+    };
+
+    if (typeof updateInfo.updateObject.rid === 'number') {
+      const onEvent = new Channel<any>();
+      onEvent.onmessage = handleProgressEvent;
+      await invoke('install_desktop_update', {
+        rid: updateInfo.updateObject.rid,
+        onEvent,
+      });
+    } else {
+      await updateInfo.updateObject.downloadAndInstall(handleProgressEvent);
+    }
 
     onProgress?.(100, 'Update installed! Restarting TotumVault...');
     await relaunch();

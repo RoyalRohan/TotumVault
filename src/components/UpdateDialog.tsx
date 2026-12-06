@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
-import { Download, RefreshCw, X, AlertCircle, ArrowRight } from 'lucide-react';
+import { Download, RefreshCw, X, AlertCircle, ArrowRight, ExternalLink } from 'lucide-react';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { UpdateInfo } from '../types';
 import { downloadAndInstallUpdate } from '../utils/updater';
+import { requireNetworkAccess } from '../utils/networkPolicy';
 
 interface UpdateDialogProps {
   updateInfo: UpdateInfo;
@@ -32,7 +34,29 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
       });
     } catch (err: any) {
       setIsUpdating(false);
-      setErrorMessage(err?.message || 'Failed to download or install update');
+      const extracted =
+        typeof err === 'string'
+          ? err
+          : err?.message || (typeof err?.toString === 'function' ? err.toString() : '');
+      setErrorMessage(extracted || 'Failed to download or install update');
+    }
+  };
+
+  const handleManualDownload = async () => {
+    const target = updateInfo.assetDownloadUrl || updateInfo.htmlUrl;
+    if (!target) return;
+    try {
+      await requireNetworkAccess('updater:download');
+    } catch (err: any) {
+      setErrorMessage(typeof err === 'string' ? err : err?.message || String(err));
+      return;
+    }
+    try {
+      await openUrl(target);
+    } catch {
+      if (typeof window !== 'undefined') {
+        window.open(target, '_blank', 'noopener,noreferrer');
+      }
     }
   };
 
@@ -83,9 +107,23 @@ export const UpdateDialog: React.FC<UpdateDialogProps> = ({
           {errorMessage && (
             <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-400 flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div>
+              <div className="flex-1 min-w-0">
                 <p className="font-semibold">Update Error</p>
-                <p className="mt-0.5">{errorMessage}</p>
+                <p className="mt-0.5 break-words">{errorMessage}</p>
+                {(updateInfo.assetDownloadUrl || updateInfo.htmlUrl) && (
+                  <button
+                    type="button"
+                    onClick={handleManualDownload}
+                    className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-900/50 hover:bg-rose-200 dark:hover:bg-rose-900/80 text-rose-800 dark:text-rose-200 font-semibold transition-colors cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>
+                      {updateInfo.assetName
+                        ? `Download ${updateInfo.assetName} Manually`
+                        : 'Open Release Downloads'}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
           )}
