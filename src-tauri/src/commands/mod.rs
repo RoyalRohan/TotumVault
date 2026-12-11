@@ -1333,97 +1333,101 @@ fn install_staged_linux_package(pkg_path: &Path, format: LinuxPkgFormat) -> Resu
     sudo_res
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[tauri::command]
 pub async fn install_desktop_update(
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] webview: tauri::Webview,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] rid: tauri::ResourceId,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] on_event: tauri::ipc::Channel<DesktopUpdateProgressEvent>,
+    policy: State<'_, Arc<NetworkPolicyService>>,
+) -> Result<(), String> {
+    let _net_guard = policy
+        .require_network_access("updater:download")
+        .map_err(|e| e.to_string())?;
+    Err("Desktop updater is not supported on mobile platforms.".to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+pub async fn install_desktop_update(
+    webview: tauri::Webview,
+    rid: tauri::ResourceId,
+    on_event: tauri::ipc::Channel<DesktopUpdateProgressEvent>,
     policy: State<'_, Arc<NetworkPolicyService>>,
 ) -> Result<(), String> {
     let _net_guard = policy
         .require_network_access("updater:download")
         .map_err(|e| e.to_string())?;
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        Err("Desktop updater is not supported on mobile platforms.".to_string())
-    }
+    let update = {
+        let res = webview
+            .resources_table()
+            .get::<tauri_plugin_updater::Update>(rid)
+            .map_err(|e| format!("Updater session expired or invalid: {}", e))?;
+        (*res).clone()
+    };
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(target_os = "linux")]
     {
-        let update = {
-            let res = webview
-                .resources_table()
-                .get::<tauri_plugin_updater::Update>(rid)
-                .map_err(|e| format!("Updater session expired or invalid: {}", e))?;
-            (*res).clone()
+        use tauri::utils::config::BundleType;
+        let linux_pkg_format = match tauri::utils::platform::bundle_type() {
+            Some(BundleType::Rpm) => Some(LinuxPkgFormat::Rpm),
+            Some(BundleType::Deb) => {
+                if Path::new("/etc/arch-release").exists() && !Path::new("/usr/bin/dpkg").exists() {
+                    return Err("Arch Linux installation detected: please click 'Download Package Manually' to upgrade with pacman -U.".to_string());
+                }
+                Some(LinuxPkgFormat::Deb)
+            }
+            _ => None,
         };
 
-        #[cfg(target_os = "linux")]
-        {
-            use tauri::utils::config::BundleType;
-            let linux_pkg_format = match tauri::utils::platform::bundle_type() {
-                Some(BundleType::Rpm) => Some(LinuxPkgFormat::Rpm),
-                Some(BundleType::Deb) => {
-                    if Path::new("/etc/arch-release").exists() && !Path::new("/usr/bin/dpkg").exists() {
-                        return Err("Arch Linux installation detected: please click 'Download Package Manually' to upgrade with pacman -U.".to_string());
-                    }
-                    Some(LinuxPkgFormat::Deb)
-                }
-                _ => None,
+        if let Some(pkg_format) = linux_pkg_format {
+            let mut first_chunk = true;
+            let verified_bytes = update
+                .download(
+                    |chunk_length, content_length| {
+                        if first_chunk {
+                            first_chunk = false;
+                            let _ = on_event.send(DesktopUpdateProgressEvent::Started { content_length });
+                        }
+                        let _ = on_event.send(DesktopUpdateProgressEvent::Progress { chunk_length });
+                    },
+                    || {
+                        let _ = on_event.send(DesktopUpdateProgressEvent::Finished);
+                    },
+                )
+                .await
+                .map_err(|e| format!("Update download or signature verification failed: {}", e))?;
+
+            verify_linux_package_magic(&verified_bytes, pkg_format)?;
+
+            let ext = match pkg_format {
+                LinuxPkgFormat::Rpm => "rpm",
+                LinuxPkgFormat::Deb => "deb",
             };
 
-            if let Some(pkg_format) = linux_pkg_format {
-                let mut first_chunk = true;
-                let verified_bytes = update
-                    .download(
-                        |chunk_length, content_length| {
-                            if first_chunk {
-                                first_chunk = false;
-                                let _ = on_event.send(DesktopUpdateProgressEvent::Started { content_length });
-                            }
-                            let _ = on_event.send(DesktopUpdateProgressEvent::Progress { chunk_length });
-                        },
-                        || {
-                            let _ = on_event.send(DesktopUpdateProgressEvent::Finished);
-                        },
-                    )
-                    .await
-                    .map_err(|e| format!("Update download or signature verification failed: {}", e))?;
-
-                verify_linux_package_magic(&verified_bytes, pkg_format)?;
-
-                let ext = match pkg_format {
-                    LinuxPkgFormat::Rpm => "rpm",
-                    LinuxPkgFormat::Deb => "deb",
-                };
-
-                return tauri::async_runtime::spawn_blocking(move || {
-                    let (_guard, pkg_path) = stage_verified_linux_package(&verified_bytes, ext)?;
-                    install_staged_linux_package(&pkg_path, pkg_format)
-                })
-                .await
-                .map_err(|e| format!("Installer task error: {}", e))?;
-            }
-        }
-
-        let mut first_chunk = true;
-        update
-            .download_and_install(
-                |chunk_length, content_length| {
-                    if first_chunk {
-                        first_chunk = false;
-                        let _ = on_event.send(DesktopUpdateProgressEvent::Started { content_length });
-                    }
-                    let _ = on_event.send(DesktopUpdateProgressEvent::Progress { chunk_length });
-                },
-                || {
-                    let _ = on_event.send(DesktopUpdateProgressEvent::Finished);
-                },
-            )
+            return tauri::async_runtime::spawn_blocking(move || {
+                let (_guard, pkg_path) = stage_verified_linux_package(&verified_bytes, ext)?;
+                install_staged_linux_package(&pkg_path, pkg_format)
+            })
             .await
-            .map_err(|e| format!("Update installation failed: {}", e))
+            .map_err(|e| format!("Installer task error: {}", e))?;
+        }
     }
+
+    let mut first_chunk = true;
+    update
+        .download_and_install(
+            |chunk_length, content_length| {
+                if first_chunk {
+                    first_chunk = false;
+                    let _ = on_event.send(DesktopUpdateProgressEvent::Started { content_length });
+                }
+                let _ = on_event.send(DesktopUpdateProgressEvent::Progress { chunk_length });
+            },
+            || {
+                let _ = on_event.send(DesktopUpdateProgressEvent::Finished);
+            },
+        )
+        .await
+        .map_err(|e| format!("Update installation failed: {}", e))
 }
 
 #[tauri::command]
